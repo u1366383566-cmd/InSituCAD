@@ -34,7 +34,17 @@ import cv2
 import numpy as np
 import requests
 from PIL import Image, ImageDraw, ImageFont
-from rapidocr_onnxruntime import RapidOCR
+try:
+    # 安全延迟导入：无 rapidocr_onnxruntime 环境下导入本模块不再直接失败，
+    # 仅在真正需要本地 OCR 兜底时给出明确报错
+    from rapidocr_onnxruntime import RapidOCR
+except Exception:
+    RapidOCR = None
+
+# CAD 可交付级排版升级：统一工程字体链 / 安全区排版引擎 / 交付质检
+import cad_fonts
+import cad_layout
+import cad_qa
 
 # ==================== 默认配置区 ====================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -267,7 +277,14 @@ _TARGET_FONT_BY_LANG = {
 
 
 def get_font_for_lang(target_lang=None):
-    """按目标语言挑回填字体，找不到专用字体时回退到中文字体链"""
+    """按目标语言挑回填字体：优先 cad_fonts 跨平台扫描（统一工程无衬线栈，
+    项目 fonts/ → Linux 系统字库 → Windows 字库），找不到再走旧固定路径链"""
+    try:
+        p = cad_fonts.find_font_for_lang(target_lang)
+        if p:
+            return p
+    except Exception:
+        pass
     for p in _TARGET_FONT_BY_LANG.get(target_lang or "", []):
         if os.path.exists(p):
             return p
@@ -318,7 +335,8 @@ def extract_text_lines(page, min_chars=60):
     """矢量 PDF 文字层直读：逐行精确提取翻译单元。
     文本/位置/字号均为文件内精确值（零识别损耗），与 OCR 框同构。
     返回 (units, alnum_chars)；有效字符量低于 min_chars 视为扫描件/图片页，
-    调用方回退 OCR+视觉路径。"""
+    调用方回退 OCR+视觉路径。单元透传 'dir'（书写方向）与 'color'
+    （首个 span 的 0-1 RGB 前景色，缺失为 None），Mock 行缺字段时安全默认。"""
     units = []
     alnum = 0
     for blk in page.get_text("dict", sort=True)["blocks"]:
@@ -330,10 +348,28 @@ def extract_text_lines(page, min_chars=60):
             if not is_translatable(txt):
                 continue
             x0, y0, x1, y1 = ln["bbox"]
-            units.append({'rect': fitz.Rect(x0, y0, x1, y1),
+            spans_l = ln.get("spans", [])
+            color = None
+            for sp in spans_l:
+                c = sp.get("color")
+                if isinstance(c, int) and c != 0:
+                    color = ((c >> 16 & 255) / 255.0, (c >> 8 & 255) / 255.0,
+                             (c & 255) / 255.0)
+                    break
+            layout_rect = fitz.Rect(x0, y0, x1, y1)
+            # MuPDF can return a *horizontal* ascender side even for reversed
+            # text (dir=-1,0). Mirror only that malformed metric at its baseline;
+            # keep the extractor bbox untouched for OCR dedup and redaction.
+            if ln.get('dir') == (-1, 0) and spans_l and 'origin' in spans_l[0]:
+                baseline = spans_l[0]['origin'][1]
+                if baseline - y0 > y1 - baseline:
+                    layout_rect.y0, layout_rect.y1 = 2*baseline-y1, 2*baseline-y0
+            units.append({'rect': fitz.Rect(x0, y0, x1, y1), 'layout_rect': layout_rect,
                           'px': (x0 / SCALE, y0 / SCALE, x1 / SCALE, y1 / SCALE),
                           'text': txt,
-                          'line_h': y1 - y0, 'n_lines': 1})
+                          'line_h': y1 - y0, 'n_lines': 1,
+                          'dir': ln.get('dir'), 'color': color,
+                          'source': 'vector'})
     # PDF generators may wrap the last Han character onto a separate line.
     # Join it to the closest aligned preceding line so the model sees the word.
     for unit in list(units):
@@ -348,20 +384,42 @@ def extract_text_lines(page, min_chars=60):
             previous = min(candidates, key=lambda other: rect.y0 - other['rect'].y1)
             previous['text'] += unit['text']
             previous['rect'] |= rect
+            previous['layout_rect'] |= unit['layout_rect']
             units.remove(unit)
     if alnum < min_chars:
         return [], alnum
     return units, alnum
 
 
-def translate_text_blocks(text_map, provider, lang_name, batch_progress=None):
+def extract_static_text_boxes(page):
+    """矢量文字层里的全部「不译静态框」：尺寸数字（61/14/825）、代号（M5/D）、
+    纯数字与 DEFAULT_SKIP 项。译文排版扩展绝不可覆盖它们。"""
+    out = []
+    for blk in page.get_text("dict", sort=True)["blocks"]:
+        for ln in blk.get("lines", []):
+            txt = "".join(sp["text"] for sp in ln.get("spans", [])).strip()
+            if not txt:
+                continue
+            if is_translatable(txt) and not cad_layout.looks_static(txt):
+                continue
+            x0, y0, x1, y1 = ln["bbox"]
+            out.append({'rect': fitz.Rect(x0, y0, x1, y1),
+                        'text': txt, 'line_h': y1 - y0})
+    return out
+
+
+def translate_text_blocks(text_map, provider, lang_name, batch_progress=None,
+                          block_meta=None, prompt_style=None):
     """文字层直读路径 / Excel 单元格共用的纯文本批量翻译：
     {行下标: 原文} → (items, usage)。
     items: [{id, original, translation, lang}]（与视觉读图返回同构，调用方逻辑一致）；
     usage: {'prompt_tokens', 'completion_tokens'} 累计值。
     每批 20 行控制模型输出长度；单批失败重试 3 次并打印日志，仍失败则该批
     条目缺失（调用方按保持原文处理，覆盖率可从日志核对）。
-    batch_progress(done, total)：每批结束后回调（无论成败），供上层推进进度条。"""
+    batch_progress(done, total)：每批结束后回调（无论成败），供上层推进进度条。
+    block_meta（可选，默认 None 不影响既有调用）：{id: {kind, context, max_chars}}，
+    为短标/圈内单字注入邻近上下文、按 note_para/table_cell/callout 分场景给词；
+    prompt_style='condense'：对触底仍溢框条目按 max_chars 预算定向凝练重写。"""
     url = provider['base_url'].rstrip('/') + '/chat/completions'
     headers = {'Authorization': f"Bearer {provider['api_key']}", 'Content-Type': 'application/json'}
     ids = sorted(text_map)
@@ -371,17 +429,47 @@ def translate_text_blocks(text_map, provider, lang_name, batch_progress=None):
     out = []
     for start in range(0, len(ids), 20):
         batch = ids[start:start + 20]
-        payload_items = [{"id": k, "original": text_map[k]} for k in batch]
-        prompt = (
-            "你是资深的酒店家具定制与室内深化施工图专家。输入 JSON 数组的每个元素是建筑图纸上"
-            "的一行文字（可能是标注、说明段落的一行或表格单元格，相邻单元格是相互独立的短文本）。"
-            f"请将每个 original 翻译为{lang_name}；"
-            "若内容是纯数字、尺寸、型号代号、规范编号或代码，translation 保持原文不动；"
-            "lang 字段必须填 original 原文的语言两位小写代码（如 zh/en/ru），不是译文的语言；"
-            "严格输出与输入长度完全一致的 JSON 数组: "
-            "[{\"id\": 1, \"original\": \"...\", \"translation\": \"...\", \"lang\": \"en\"}]，"
-            "必须覆盖全部编号，一个都不能漏，不要输出任何其他解释。输入如下：\n"
-            + json.dumps(payload_items, ensure_ascii=False))
+        payload_items = []
+        for k in batch:
+            item = {"id": k, "original": text_map[k]}
+            m = (block_meta or {}).get(k) or {}
+            if m.get('kind'):
+                item['kind'] = m['kind']
+            if m.get('context'):
+                item['context'] = m['context']
+            if m.get('max_chars'):
+                item['max_chars'] = m['max_chars']
+            payload_items.append(item)
+        if prompt_style == 'condense':
+            prompt = (
+                "你是资深的酒店家具定制与室内深化施工图专家。输入 JSON 数组的每个元素是"
+                "工程图纸上一行已翻译但放不进原格的文字，需要按格宽预算重新凝练翻译为"
+                f"{lang_name}；每条译文长度不得超过其 max_chars 字符数；"
+                "符合国际工程制图紧凑习惯：省略冠词与冗余修饰，可用通用工程简写"
+                "（THK、QTY、W/、DIA、BOT、TYP 等），含义不得改变。"
+                "严格输出与输入长度完全一致的 JSON 数组: "
+                "[{\"id\": 1, \"original\": \"...\", \"translation\": \"...\", \"lang\": \"en\"}]，"
+                "必须覆盖全部编号，一个都不能漏，不要输出任何其他解释。输入如下：\n"
+                + json.dumps(payload_items, ensure_ascii=False))
+        else:
+            prompt = (
+                "你是资深的酒店家具定制与室内深化施工图专家。输入 JSON 数组的每个元素是建筑图纸上"
+                "的一行文字（可能是标注、说明段落的一行或表格单元格，相邻单元格是相互独立的短文本）。"
+                f"请将每个 original 翻译为{lang_name}；"
+                "若内容是纯数字、尺寸、型号代号、规范编号或代码，translation 保持原文不动；"
+                "lang 字段必须填 original 原文的语言两位小写代码（如 zh/en/ru），不是译文的语言；")
+            if block_meta:
+                prompt += (
+                    "若条目带 context 字段，参考其邻近文字理解语义后再译（如圈内单字「进」"
+                    "邻近「进风口」时应译 In 而非 Enter），但只翻译 original 本身；"
+                    "kind=note_para 输出完整规范的条文表述；kind=table_cell 或 callout "
+                    "输出符合国际工程制图习惯的紧凑专业表述（省略冗余冠词，必要时用通用"
+                    "工程简写如 THK/QTY/W/）；同一张图内重复出现的术语译法必须完全一致；")
+            prompt += (
+                "严格输出与输入长度完全一致的 JSON 数组: "
+                "[{\"id\": 1, \"original\": \"...\", \"translation\": \"...\", \"lang\": \"en\"}]，"
+                "必须覆盖全部编号，一个都不能漏，不要输出任何其他解释。输入如下：\n"
+                + json.dumps(payload_items, ensure_ascii=False))
         payload = {'model': provider['vision_model'], 'temperature': 0,
                    'messages': [{'role': 'user', 'content': prompt}]}
         if provider.get('disable_thinking'):
@@ -498,13 +586,31 @@ def build_grid_images(img, boxes, pad=12, label_h=30, max_width=2000, max_height
 
 
 # ==================== 视觉大模型：读字 + 翻译一步完成 ====================
-def vision_read_translate(grid_png_bytes, provider, target_lang, ocr_hints):
+def vision_read_translate(grid_png_bytes, provider, target_lang, ocr_hints,
+                          block_meta=None):
     """把编号网格图发给多模态模型，一次调用完成读字与翻译。
-    返回 (items, usage)。items: [{id, original, translation}]"""
+    返回 (items, usage)。items: [{id, original, translation}]
+    block_meta（可选，默认 None 不影响既有调用）：{编号: {kind, context}}，
+    为短标/圈内单字注入邻近上下文并要求工程图纸紧凑表达。"""
     url = provider['base_url'].rstrip('/') + '/chat/completions'
     hints_text = '\n'.join(
         f'编号 {i} 的 OCR 初读结果（可能有识别错误，以图片为准）: "{t}"'
         for i, t in ocr_hints.items())
+    meta_lines = []
+    for i, m in (block_meta or {}).items():
+        bits = []
+        if m.get('context'):
+            bits.append(f"附近文字: {m['context']}")
+        if m.get('kind'):
+            bits.append(f"类型: {m['kind']}")
+        if bits:
+            meta_lines.append(f"编号 {i}（{'; '.join(bits)}）")
+    meta_text = ""
+    if meta_lines:
+        meta_text = ("\n各编号的邻近上下文与类型（用于正确理解短标/圈内单字语义，"
+                     "如圈内「进」邻近「进风口」应译 In 而非 Enter；表格与引线标注"
+                     "请使用国际工程图纸紧凑表达，可用 THK/QTY/W/ 等通用简写，"
+                     "同一张图重复术语译法保持一致）:\n" + "\n".join(meta_lines[:40]))
     prompt = (
         f"你是资深的酒店家具定制与室内深化施工图专家。这张图是把 CAD 图纸上的文字区域逐个裁剪后拼成的网格图，"
         f"黑底白字的数字是编号，编号下方是该区域的文字裁剪图（部分裁剪图里的文字是竖排或旋转的，保持原样未摆正）。\n"
@@ -515,7 +621,8 @@ def vision_read_translate(grid_png_bytes, provider, target_lang, ocr_hints):
         f"严格输出 JSON 数组，格式: "
         f"[{{\"id\": 1, \"original\": \"原文\", \"translation\": \"译文\", \"lang\": \"vi\"}}]，"
         f"必须覆盖图中出现的所有编号，一个都不能漏，不要输出任何其他解释。\n"
-        f"以下是各编号的 OCR 初读结果（可能存在识别错误，一切以图片为准）:\n{hints_text}")
+        f"以下是各编号的 OCR 初读结果（可能存在识别错误，一切以图片为准）:\n{hints_text}"
+        f"{meta_text}")
     img_b64 = base64.b64encode(grid_png_bytes).decode()
     payload = {
         'model': provider['vision_model'],
@@ -992,12 +1099,36 @@ def visible_cell_bounds(page, colors, bounds, zoom=2.0):
     return result
 
 
+_join_unit_texts = cad_layout.join_unit_texts
+
+
+def _fallback_render_text(page, lines, size, rect, rot, font_file, color=(0, 0, 0)):
+    """HTMLBox 不可用时的 insert_text 兜底渲染（旧版 PyMuPDF 环境仍可交付）"""
+    use_ff = None if _is_latin_text(''.join(lines)) else font_file
+    fname = 'helv' if use_ff is None else 'cjk'
+    # Work in the text's own coordinate system, then map each baseline back.
+    # This also handles multiple lines at 90/270 and reversed baselines at 180.
+    to_text = fitz.Matrix(rot)
+    box = rect * to_text
+    gap = _LINE_GAP * size
+    y = box.y0 + (box.height - (len(lines)-1)*gap - size) / 2 + .8*size
+    for i, line in enumerate(lines):
+        width = cad_layout.text_width(line, size, use_ff)
+        pos = fitz.Point(box.x0 + (box.width-width)/2, y + i*gap) * ~to_text
+        page.insert_text(pos, line, fontname=fname, fontfile=use_ff,
+                         fontsize=size, color=color, rotate=rot)
+
+
 def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", progress_callback=None, provider=None, ocr_api_url=None):
     """
-    处理 CAD 图纸翻译主入口（视觉读图管线）。
-    流程：检测框(远程PaddleOCR优先/本地RapidOCR兜底) -> 裁框拼编号网格
-          -> 视觉大模型一次调用完成「读字+翻译」-> 企业词库强制优先 -> 原位擦除回填。
+    处理 CAD 图纸翻译主入口（视觉读图管线 · 可交付级排版升级版）。
+    流程：障碍探测(线框/图形/静态尺寸保护) -> 翻译单元获取(文字层直读 + 自适应
+          高DPI切片OCR + 圆圈400DPI补检) -> 结构化合块(断点守卫/符号隔离)
+          -> 邻近上下文+分场景翻译 -> 企业词库强制优先 -> 分区安全框求解
+          -> 同侪组字号统一 -> 碰撞避让 -> 极值定向凝练 -> 两阶段分通道保线擦除
+          -> HarfBuzz HTMLBox 统一字体回填 -> 交付质检 qa_report。
     provider 为任务开始时锁定的引擎快照（OpenAI 兼容），中途切换引擎不影响本任务。
+    返回字典在既有字段基础上新增可选 qa_report；交付质检文本附在 summary 末尾。
     """
     provider = provider or get_active_provider()
     if not provider:
@@ -1011,9 +1142,15 @@ def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", 
     print(f"输出目标: {output_path}")
     print("=" * 50)
 
-    # 回填字体按目标语言选择（日韩用专有字体、越/俄/土等用 Arial，其余回退中文字体链）
+    # 统一工程无衬线字体包（HarfBuzz HTMLBox 渲染基座，全语种同一字栈）
+    bundle = None
+    try:
+        bundle = cad_fonts.build_html_font_bundle(target_lang)
+    except Exception as e:
+        print(f"  [字体包构建失败，回退 insert_text] {e}")
+    # 回填字体按目标语言选择（HTMLBox 兜底渲染 / Excel 图片路径共用）
     font_file = get_font_for_lang(target_lang)
-    if not font_file:
+    if not font_file and not bundle:
         return {"success": False, "error": "未找到可用字体（SimHei/微软雅黑/Arial 等）"}
 
     cache = load_cache()
@@ -1049,6 +1186,17 @@ def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", 
     vector_pages = 0  # 文字层直读页数（矢量 PDF 跳过 OCR/识图）
     vlm_usage = {'prompt_tokens': 0, 'completion_tokens': 0}
     vlm_calls = 0
+    # 交付质检累计
+    qa_units = 0            # 可译单元总数
+    qa_translated_units = 0  # 译出并回填单元数
+    qa_overflow = []        # 溢框条目
+    qa_collisions = 0
+    qa_min_font = 0
+    qa_suspects = []        # 疑似漏翻原文
+    qa_peers = 0
+    qa_peer_nonuniform = 0
+    qa_nudged = 0
+    qa_supplements = 0
 
     def progress(frac, msg):
         if progress_callback:
@@ -1059,6 +1207,7 @@ def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", 
         page = doc[pno]
         real_pno = page_indices_1based[pno]
         orig_rot = page.rotation
+        upright, to_raw = page.rotation_matrix, page.derotation_matrix
         if orig_rot != 0:
             page.set_rotation(0)
 
@@ -1068,7 +1217,7 @@ def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", 
         def inner(frac, msg):
             progress(base + weight * frac, f"原图第 {real_pno} 页: {msg}")
 
-        # --- 1) 翻译单元获取：文字层直读 + OCR 互补 ---
+        # --- 1) 翻译单元获取：文字层直读 + 自适应高DPI切片OCR + 圆圈补检 ---
         # 矢量图纸常见"混合"情况：标题/目录/图签用真字体（有文字层），密集正文与
         # 表格是 SHX 轮廓字（文字层不可见，get_text 取不到）。因此两条通道都跑：
         # 文字层单元零损耗直读；OCR 覆盖剩余区域，与文字层重叠的框去重丢弃
@@ -1078,48 +1227,94 @@ def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", 
             vector_pages += 1
             print(f"  - 原图第 {real_pno} 页: 文字层直读 {vec_count} 行（{vec_chars} 字符）")
 
-        pix = page.get_pixmap(dpi=DPI)
+        # 不译静态框（尺寸数字 61/14/825、代号 M5/D 等）：作为不可侵犯障碍物
+        static_units = extract_static_text_boxes(page)
+
+        # 全量障碍探测：闭合线框（含无填充黑线框）/ 结构线段 / 图形包围盒 /
+        # 符号圆圈 / 静态框，供合块与安全区求解使用
+        obstacles = cad_layout.extract_page_obstacles(
+            page,
+            text_boxes=[u['rect'] for u in boxes],
+            static_boxes=[s['rect'] for s in static_units])
+
+        # 自适应 DPI 位图（常规图纸 250~300，控制像素上限）
+        dpi = cad_qa.adaptive_dpi(page)
+        pix = page.get_pixmap(dpi=dpi)
         img = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3]
+        page_zoom = dpi / 72.0
 
-        # 文字检测：远程优先，本地兜底
-        png = pix.tobytes('png')
-        ocr_items = remote_ocr(png, ocr_api_url)
-        if ocr_items is not None:
-            if ocr_engine_name is None:
-                ocr_engine_name = '远程PaddleOCR'
-        else:
+        remote_state = {'ok': False}
+
+        def _remote_call(png_bytes):
+            items = remote_ocr(png_bytes, ocr_api_url)
+            if items is not None:
+                remote_state['ok'] = True
+            return items
+
+        def _local_call(im):
+            nonlocal local_ocr_engine
             if local_ocr_engine is None:
+                if RapidOCR is None:
+                    raise ImportError(
+                        "远程 OCR 不可用且本地 OCR 依赖 rapidocr_onnxruntime 未安装，"
+                        "请安装该包（pip install rapidocr_onnxruntime）或配置 OCR 服务地址")
                 local_ocr_engine = RapidOCR()
-            ocr_items = local_ocr(img, local_ocr_engine)
-            ocr_engine_name = '本地RapidOCR'
+            return local_ocr(im, local_ocr_engine)
 
-        ocr_boxes = []
-        for (x0, y0, x1, y1, text, conf) in ocr_items:
-            t = str(text).strip()
-            if not is_translatable(t):
-                continue
-            rect = fitz.Rect(x0 * SCALE, y0 * SCALE, x1 * SCALE, y1 * SCALE)
-            ocr_boxes.append({'rect': rect, 'text': t, 'px': (x0, y0, x1, y1)})
-
-        # 去重：OCR 框中心落在文字层单元内（外扩 2pt）的丢弃——该处已有精确文本，
-        # 保留只会以低质量识别覆盖高质量原文
-        vec_rects = [b['rect'] for b in boxes]
-        kept_ocr = []
-        for b in ocr_boxes:
-            c = fitz.Point((b['rect'].x0 + b['rect'].x1) / 2, (b['rect'].y0 + b['rect'].y1) / 2)
-            covered = any(fitz.Rect(r.x0 - 2, r.y0 - 2, r.x1 + 2, r.y1 + 2).contains(c) for r in vec_rects)
-            if not covered:
-                kept_ocr.append(b)
-        if len(kept_ocr) != len(ocr_boxes):
-            print(f"  - 原图第 {real_pno} 页: OCR {len(ocr_boxes)} 框，去除与文字层重叠 {len(ocr_boxes) - len(kept_ocr)} 个")
+        ocr_raw, ocr_static_raw, ocr_meta = cad_qa.detect_ocr_boxes_adaptive(
+            page, img, dpi,
+            ocr_func=_remote_call,
+            local_call=_local_call,
+            existing_rects=[u['rect'] for u in boxes],
+            obstacles=obstacles,
+            static_judge=lambda t: (not is_translatable(t)) or cad_layout.looks_static(t))
+        ocr_engine_name = ('远程PaddleOCR' if remote_state['ok'] else '本地RapidOCR') \
+            if (ocr_raw or ocr_static_raw) else ocr_engine_name
+        kept_ocr = cad_qa.normalize_ocr_units(ocr_raw, 72.0 / dpi)
+        kept_static = cad_qa.normalize_static_boxes(ocr_static_raw, 72.0 / dpi)
+        static_units = static_units + kept_static
+        if kept_static:
+            print(f"  - 原图第 {real_pno} 页: 识图静态数字/代号 {len(kept_static)} 个（纳入障碍保护）")
+        if ocr_meta.get('sliced'):
+            print(f"  - 原图第 {real_pno} 页: 大图启用切片 OCR（DPI {dpi}）")
+        if ocr_meta.get('supplements'):
+            print(f"  - 原图第 {real_pno} 页: 圆圈符号补检 {ocr_meta['supplements']} 处")
+        qa_supplements += ocr_meta.get('supplements', 0)
         boxes = boxes + kept_ocr
+        raw_obstacles = cad_layout.extract_page_obstacles(
+            page, text_boxes=[u['rect'] for u in boxes],
+            static_boxes=[u['rect'] for u in static_units], zoom=page_zoom, img=img)
+        obstacles = cad_layout.reading_obstacles(raw_obstacles, upright)
+        boxes = [cad_layout.reading_unit(u, upright) for u in boxes]
         inner(0.15, f"翻译单元：文字层 {vec_count} 行 + 识图 {len(kept_ocr)} 框")
 
-        # --- 2) 翻译：文字层行→纯文本批量；SHX/图片区域→裁框网格视觉读图 ---
-        vlm_results = {}
-        if vec_count:
-            text_map = {i: boxes[i]['text'] for i in range(vec_count)}
-            items, text_usage = translate_text_blocks(text_map, provider, lang_name)
+        # --- 1.5) 智能结构化合块（断行续写合块 + 断点守卫 + 符号圆圈隔离）---
+        blocks = cad_layout.group_cad_units(boxes, obstacles)
+        cad_qa.attach_spatial_context(blocks)
+        # OCR 块前景色提取（矢量块已带 span 色，OCR 框从像素簇取中位色）
+        for blk in blocks:
+            if blk.get('color') is None:
+                if blk.get('source') == 'ocr':
+                    try:
+                        blk['color'] = cad_qa.extract_fg_color(img, blk['rect'] * to_raw, page_zoom)
+                    except Exception:
+                        blk['color'] = (0.0, 0.0, 0.0)
+                else:
+                    blk['color'] = (0.0, 0.0, 0.0)
+
+        # --- 2) 翻译：矢量块→纯文本批量（附上下文/场景）；SHX/图片区域→裁框网格视觉读图 ---
+        vlm_results = {}   # 块下标 -> (original, translation)
+        unit_trans = {}    # (块下标, 单元下标) -> translation（OCR 路径）
+        vec_blocks = [i for i, b in enumerate(blocks) if b.get('source') == 'vector']
+        if vec_blocks:
+            text_map = {}
+            block_meta = {}
+            for i in vec_blocks:
+                text_map[i] = '\n'.join(u.get('text', '') for u in blocks[i]['units'])
+                block_meta[i] = {'kind': blocks[i].get('kind'),
+                                 'context': blocks[i].get('context', '')}
+            items, text_usage = translate_text_blocks(text_map, provider, lang_name,
+                                                      block_meta=block_meta)
             vlm_usage['prompt_tokens'] += text_usage.get('prompt_tokens', 0)
             vlm_usage['completion_tokens'] += text_usage.get('completion_tokens', 0)
             for it in items:
@@ -1127,7 +1322,7 @@ def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", 
                     iid = int(it.get('id', -1))
                 except Exception:
                     continue
-                if iid < 0 or iid >= vec_count:
+                if iid not in text_map:
                     continue
                 original = str(it.get('original', '')).strip()
                 trans = str(it.get('translation', '')).strip()
@@ -1136,16 +1331,29 @@ def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", 
                     lang = normalize_lang_code(it.get('lang'))
                     if lang:
                         lang_votes.append(lang)
-            inner(0.5, f"文本翻译完成 {len(vlm_results)}/{vec_count} 行")
-        ocr_units = boxes[vec_count:]
-        if ocr_units:
-            grids = build_grid_images(img, ocr_units)
+            inner(0.5, f"文本翻译完成 {len(vlm_results)}/{len(vec_blocks)} 块")
+        ocr_blocks = [i for i, b in enumerate(blocks) if b.get('source') != 'vector']
+        if ocr_blocks:
+            # 裁框网格按单元构建（与旧版一致），翻译回填按块合并
+            ocr_unit_boxes = []
+            unit_ref = []
+            for i in ocr_blocks:
+                for j, u in enumerate(blocks[i]['units']):
+                    ocr_unit_boxes.append(u)
+                    unit_ref.append((i, j))
+            grids = build_grid_images(img, ocr_unit_boxes)
             for gi, (grid_png, id_map) in enumerate(grids):
-                hints = {i: ocr_units[bi]['text'] for i, bi in id_map.items()}
+                hints = {i: ocr_unit_boxes[bi]['text'] for i, bi in id_map.items()}
+                grid_meta = {}
+                for i, bi in id_map.items():
+                    bi_blk, bi_u = unit_ref[bi]
+                    grid_meta[i] = {'kind': blocks[bi_blk].get('kind'),
+                                    'context': blocks[bi_blk].get('context', '')}
                 items = []
                 for attempt in range(2):
                     try:
-                        items, usage = vision_read_translate(grid_png, provider, lang_name, hints)
+                        items, usage = vision_read_translate(grid_png, provider, lang_name, hints,
+                                                             block_meta=grid_meta)
                         vlm_usage['prompt_tokens'] += usage.get('prompt_tokens', 0)
                         vlm_usage['completion_tokens'] += usage.get('completion_tokens', 0)
                         vlm_calls += 1
@@ -1164,125 +1372,305 @@ def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", 
                     original = str(it.get('original', '')).strip()
                     trans = str(it.get('translation', '')).strip()
                     if original:
-                        vlm_results[vec_count + bi] = (original, trans)
+                        unit_trans[unit_ref[bi]] = trans
                         lang = normalize_lang_code(it.get('lang'))
                         if lang:
                             lang_votes.append(lang)
                 inner(0.5 + 0.4 * (gi + 1) / len(grids), f"视觉读图翻译 {gi+1}/{len(grids)} 组")
+            for i in ocr_blocks:
+                orig = _join_unit_texts(blocks[i]['units'])
+                trans = _join_unit_texts([{'text': unit_trans.get((i, j), '')}
+                                          for j in range(len(blocks[i]['units']))])
+                if all(unit_trans.get((i, j)) for j in range(len(blocks[i]['units']))):
+                    vlm_results[i] = (orig, trans)
 
-        # --- 3) 确定回填内容：企业词库强制优先 ---
+        # --- 3) 确定回填内容：企业词库强制优先（块级 + 单元级键） ---
         # 词库键按翻译方向隔离：非中文目标使用 "原文@@目标语言" 后缀键，
         # 避免中→英与中→日等不同方向的译文互相污染（plain 键仅属于 zh 目标）
         jobs = []
-        job_line_heights = []
-        for bi, b in enumerate(boxes):
+        final_text = {}
+        for bi, blk in enumerate(blocks):
+            original = _join_unit_texts(blk['units'])
             if bi in vlm_results:
-                original, dst = vlm_results[bi]
+                _, dst = vlm_results[bi]
             else:
-                original, dst = b['text'], None
+                dst = None
             dst = (dst or '').strip()
             ck = make_term_key(original, target_lang) if original else original
-            # 词库中已有的词条（企业标准译法）强制覆盖模型译文
+            # 单元级词库命中（企业标准译法）整体替换：块内全部单元都有词条才覆盖，
+            # 部分命中时仅替换命中单元的拼段，保证历史逐行词条继续生效
+            if len(blk['units']) > 1:
+                parts = []
+                all_hit = True
+                for u in blk['units']:
+                    ck_u = make_term_key(u.get('text', ''), target_lang)
+                    v = str(term_zh(cache, ck_u, '')).strip() if ck_u in cache else ''
+                    if v and v != u.get('text'):
+                        parts.append(v)
+                    else:
+                        all_hit = False
+                        break
+                if all_hit and parts:
+                    dst = _join_unit_texts([{'text': p} for p in parts])
+            # 块级词库（合并段/单行）强制覆盖模型译文
             if ck and ck in cache:
                 cached_v = str(term_zh(cache, ck, '')).strip()
                 if cached_v and cached_v != original:
                     dst = cached_v
-            if dst and dst != original and dst != b['text']:
-                # 回填角度 = 页面原始旋转角：所有标注统一按「显示水平正读」写入。
-                # 已弃用 OCR 双向判别——RapidOCR 对倒置文本会内部纠偏，±90 度无法区分，
-                # 曾导致整本输出水平倒置。该规则经像素级模板匹配实验验证（R=270 页实measured）。
-                jobs.append((b['rect'], dst, ck, orig_rot))
-                job_line_heights.append(b.get('line_h', b['rect'].height))
+            if dst and dst == original:
+                final_text[bi] = dst
+            if dst and dst != original:
+                # 回填角度 = 页面原始旋转角 + 块局部旋转：统一按「显示水平正读」写入
+                jobs.append({'block': blk, 'dst': dst, 'ck': ck,
+                             'orig_text': original, 'index': bi})
 
-        # --- 4) 原位擦除回填（方向 = 页面原始旋转角，显示水平正读） ---
+        # --- 4) 安全区排版 + 两阶段分通道保线擦除 + HTMLBox 统一字体回填 ---
         ins_count = 0
         if jobs:
             # 先探测每个文字框的真实底色与所属单元格（矢量填充色优先，位图环带采样兜底），
             # 按探测色擦除而非写死白底——灰色表头/彩色底纹上不再留下白色补丁
-            bg_colors, bounds = probe_box_backgrounds(page, [j[0] for j in jobs])
+            bg_colors, bounds = probe_box_backgrounds(page, [j['block']['rect'] * to_raw for j in jobs])
             visible_bounds = visible_cell_bounds(page, bg_colors, bounds)
-            page.insert_font(fontname="cjk", fontfile=font_file)
-            for (rect, dst, ck, rot), bg, bound, visible in zip(jobs, bg_colors, bounds, visible_bounds):
-                erase = rect + (-0.5, -0.5, 0.5, 0.5)
-                clipped = bound is not None and visible is not None and bound.height - visible.height > max(2, bound.height * 0.2)
+
+            # RTL 目标语言对齐镜像（ar 左对齐镜像为右对齐）。
+            # 仅镜像语义项（表格/备注段落）；开放引线标注的对齐来自几何锚定
+            # （引出线指向哪侧文字就挂哪侧），属几何约束而非语言习惯，
+            # 镜像会让译文向障碍物一侧生长（如盖住尺寸数字），故保持原锚定。
+            rtl = (target_lang == 'ar')
+
+            def _eff_align(a, kind=None):
+                if not rtl or kind not in ('table_cell', 'note_para'):
+                    return a
+                return {'left': 'right', 'right': 'left'}.get(a, a)
+
+            # 分区安全框求解 + 对齐/朝向（全页钳制在 cropbox 内缩 2.5pt 内）
+            plans = cad_layout.solve_safe_zones([j['block'] for j in jobs], obstacles,
+                                                page_rect=obstacles['page_rect'])
+            measure_ff = bundle['primary'] if bundle else font_file
+            for job, plan, bg, bound, visible in zip(jobs, plans, bg_colors, bounds, visible_bounds):
+                blk = job['block']
+                rect = fitz.Rect(blk['rect'])
+                plan['dst'] = job['dst']
+                plan['bg'] = bg if bg else (1.0, 1.0, 1.0)
+                # visible_cell_bounds samples raw raster rows. Keep its guarded
+                # erase band in that frame; never intersect raw glyphs with upright boxes.
+                erase_clip = fitz.Rect(visible) if visible is not None else None
+                if erase_clip is not None and bound is not None and erase_clip.height > 2:
+                    if bound.height - erase_clip.height > max(2, bound.height * 0.2):
+                        erase_clip.y0 += 0.5
+                        erase_clip.y1 -= 0.5
+                job['raw_erase_clip'] = erase_clip
+                job['skip'] = False
+                base_cx = (rect.x0 + rect.x1) / 2.0
+                base_cy = (rect.y0 + rect.y1) / 2.0
+                safe = fitz.Rect(plan['safe'])
                 if bound is not None and visible is not None:
-                    safe_visible = fitz.Rect(visible)
-                    if clipped and visible.height > 2:
-                        safe_visible.y0 += 0.5
-                        safe_visible.y1 -= 0.5
-                    erase &= safe_visible
-                if not erase.is_empty:
-                    page.add_redact_annot(erase, fill=bg)
+                    bound, visible = bound * upright, visible * upright
+                clipped = (bound is not None and visible is not None
+                           and bound.height - visible.height > max(2, bound.height * 0.2))
+                if clipped:
+                    # 跨页裁切：译文居中于可见条带（沿用旧版兼容逻辑）
+                    if not rect.intersects(visible):
+                        job['skip'] = True
+                        continue
+                    band = fitz.Rect(visible)
+                    if band.height > 2:
+                        band.y0 += 0.5
+                        band.y1 -= 0.5
+                    safe.y0 = band.y0
+                    safe.y1 = band.y1
+                    base_cy = (visible.y0 + visible.y1) / 2.0
+                    plan['clipped'] = True
+                plan['safe'] = safe
+                plan['cell_safe'] = fitz.Rect(safe)
+                plan['base_cx'] = base_cx
+                plan['base_cy'] = base_cy
+                # 自然字号取字形高度轴：横排取行高，竖排取块宽（竖排块的高度是行进方向）
+                if plan.get('rot') in (90, 270):
+                    natural = max(rect.width, 4.0) * 0.88
+                else:
+                    natural = max(blk.get('line_h', rect.height), 4.0) * 0.88
+                plan['natural'] = natural
+                eff_align = _eff_align(plan['align'], plan.get('kind'))
+                fit = cad_layout.fit_text_plan(
+                    job['dst'], safe, natural, fontfile=measure_ff,
+                    align=eff_align,
+                    base_cx=base_cx, base_cy=base_cy,
+                    rot=plan['rot'], circle=plan.get('circle'),
+                    anchor=plan.get('base'))
+                # 开放区下方优先折行若垂直高度仍不足，在剩余左右安全距内适度借宽重排
+                full_safe = plan.get('open_full_safe')
+                if fit.get('overflow') and full_safe is not None and full_safe.width > safe.width + 2.0:
+                    plan['safe'] = fitz.Rect(full_safe)
+                    plan['cell_safe'] = fitz.Rect(full_safe)
+                    fit = cad_layout.fit_text_plan(
+                        job['dst'], plan['safe'], natural, fontfile=measure_ff,
+                        align=eff_align,
+                        base_cx=base_cx, base_cy=base_cy,
+                        rot=plan['rot'], circle=plan.get('circle'),
+                        anchor=plan.get('base'))
+                plan['fit'] = fit
+                plan['align'] = eff_align
+
+            # 同侪视觉组字号/行距统一（消除相邻大小跳跃的突兀感）
             try:
-                page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED)
+                _, n_groups = cad_layout.harmonize_peer_groups(
+                    [j['block'] for j in jobs], plans, fontfile=measure_ff)
+                qa_peers += n_groups
+            except Exception as e:
+                print(f"  [同侪组统一跳过] {e}")
+                n_groups = 0
+
+            cad_layout.reflow_cell_vertical_stack(plans, measure_ff)
+
+            # 极值定向凝练：仅对触底仍溢框的少数条目按真实可用宽度预算重写一次
+            overflow_idx = [k for k, p in enumerate(plans) if p.get('fit', {}).get('overflow')]
+            if overflow_idx and provider:
+                condense_items = []
+                for k in overflow_idx:
+                    job, plan = jobs[k], plans[k]
+                    condense_items.append({
+                        'idx': k, 'original': job.get('orig_text', job['dst']),
+                        'budget_w_pt': plan['safe'].width,
+                        'natural': plan['fit']['size'],
+                        'kind': plan.get('kind')})
+                condensed = cad_qa.condense_overflow_items(
+                    condense_items, provider, lang_name,
+                    translate_func=translate_text_blocks)
+                for k, new_dst in condensed.items():
+                    job, plan = jobs[k], plans[k]
+                    job['dst'] = new_dst
+                    plan['dst'] = new_dst
+                    plan['fit'] = cad_layout.fit_text_at_size(
+                        new_dst, plan['safe'], plan['fit']['size'],
+                        fontfile=measure_ff, align=plan['align'],
+                        base_cx=plan.get('base_cx'), base_cy=plan.get('base_cy'),
+                        rot=plan.get('rot', 0), circle=plan.get('circle'),
+                        anchor=plan.get('base'))
+
+                if condensed:
+                    cad_layout.reflow_cell_vertical_stack(plans, measure_ff)
+
+            # 二阶段保框折行缩字兜底：condense 后或大字号按 0.50*natural 仍溢框时，
+            # 允许继续自动折行并等比缩字至 MIN_FONT_FLOOR，严禁顶破 safe 边界
+            for job, plan in zip(jobs, plans):
+                if job.get('skip') or not plan.get('fit'):
+                    continue
+                f = plan['fit']
+                sf = plan['safe']
+                ink = fitz.Rect(f.get('ink_rect') or f.get('render_rect') or sf)
+                exceeds = (ink.x0 < sf.x0 - 0.5 or ink.x1 > sf.x1 + 0.5
+                           or ink.y0 < sf.y0 - 0.5 or ink.y1 > sf.y1 + 0.5)
+                if f.get('overflow') or exceeds:
+                    plan['fit'] = cad_layout.fit_text_strict_in_safe(
+                        plan['dst'], sf, f['size'], fontfile=measure_ff,
+                        align=plan['align'],
+                        base_cx=plan.get('base_cx'), base_cy=plan.get('base_cy'),
+                        rot=plan.get('rot', 0), circle=plan.get('circle'),
+                        anchor=plan.get('base'))
+
+            # 邻框避让：译文框与静态数字两两碰撞检测与余量内错位
+            try:
+                nudged, collisions = cad_qa.resolve_collisions_and_audit(
+                    plans, obstacles['static_boxes'], obstacles['page_rect'],
+                    fontfile=measure_ff)
+                qa_nudged += nudged
+                qa_collisions += len(collisions)
+            except Exception as e:
+                print(f"  [碰撞避让跳过] {e}")
+
+            # --- 通道 A（矢量文字层）：透明精准删字，100% 保留底纹/边框/圆圈 ---
+            channel_b = []
+            for job, bg in zip(jobs, bg_colors):
+                if job.get('skip'):
+                    continue
+                for unit in job['block']['units']:
+                    rect = unit['raw_rect']
+                    erase = rect + (-0.5, -0.5, 0.5, 0.5)
+                    if job['raw_erase_clip'] is not None:
+                        erase &= job['raw_erase_clip']
+                    if erase.is_empty:
+                        continue
+                    if job['block'].get('source') == 'vector':
+                        page.add_redact_annot(erase, fill=False)
+                    else:
+                        # 通道 B（SHX/扫描图）：内缩避开相邻框线与圆圈轮廓后按探测色擦除
+                        erase = cad_qa.shrink_erase_rect(erase, raw_obstacles)
+                        if not erase.is_empty:
+                            channel_b.append((erase, bg if bg else (1.0, 1.0, 1.0)))
+            try:
+                page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
+                                      graphics=fitz.PDF_REDACT_LINE_ART_NONE)
             except Exception:
                 page.apply_redactions()
-            for (rect, dst, ck, rot), bound, visible, line_height in zip(jobs, bounds, visible_bounds, job_line_heights):
-                clipped_height = None
-                if bound is not None and visible is not None and bound.height - visible.height > max(2, bound.height * 0.2):
-                    if not rect.intersects(visible):
-                        continue
-                    # A page-break clip can remove half a header: center its translation
-                    # in the visible portion instead of the hidden original text box.
-                    clipped_height = visible.height - 1
-                    height = min(rect.height, clipped_height)
-                    middle = (visible.y0 + visible.y1) / 2
-                    rect = fitz.Rect(rect.x0, middle - height / 2, rect.x1, middle + height / 2)
-                    bound = visible
-                # 纯西文译文走内置 Helvetica（原生西文观感），其余仍用 CJK 字体
-                use_ff = None if _is_latin_text(dst) else font_file
-                fname = "helv" if use_ff is None else "cjk"
-                # PyMuPDF rotate 为逆时针语义（90=向上书写）；与视觉模型输出的摆正角一致。
-                # 所有朝向均按实测行宽/字高把文字块在框内横纵居中，位置贴近原排版
-                if rot in (90, 270):    # 竖排：字高方向为 rect.width，行进方向为 rect.height；短标签不折行
-                    lines, calc_size = layout_backfill(dst, rect.height, rect.width, allow_wrap=False, fontfile=use_ff)
-                    lw = _text_w(lines[0], calc_size, use_ff)
-                    if rot == 90:       # 向上书写：文字沿 -y 行进、字形向 +x 展开
-                        pos_list = [(rect.x0 + (rect.width - 0.75 * calc_size) / 2,
-                                     rect.y0 + (rect.height + lw) / 2)]
-                    else:               # 向下书写：文字沿 +y 行进、字形向 -x 展开
-                        pos_list = [(rect.x1 - (rect.width - 0.75 * calc_size) / 2,
-                                     rect.y0 + (rect.height - lw) / 2)]
-                else:                   # 水平（0/180）：字高方向 rect.height，行进方向 rect.width
-                    # 宽度约束取所属单元格宽（远宽于 OCR 紧贴框，避免单词硬折断）；
-                    # 上限 4 倍防误把整页/整条底纹当单元格；无矢量命中（白底未画
-                    # 矩形/图片底）时放宽 2 倍——居中排布下对称扩展，不会单向冲格。
-                    # 字号始终锚定原文字框高。
-                    run_len = rect.width
-                    if bound is not None:
-                        centered = abs((rect.x0 + rect.x1 - bound.x0 - bound.x1) / 2) <= bound.width * 0.12
-                        if bound.width > run_len and (bound.width < rect.width * 4 or centered):
-                            run_len = max(rect.width, bound.width - 2)
-                    else:
-                        run_len = rect.width * 2.0
-                    lines, calc_size = layout_backfill(dst, run_len, min(rect.height, line_height), allow_wrap=True, fontfile=use_ff)
-                    if clipped_height:
-                        block_height = ((len(lines) - 1) * _LINE_GAP + 1) * calc_size
-                        if block_height > clipped_height:
-                            calc_size *= clipped_height / block_height
-                    gap = _LINE_GAP * calc_size
-                    block_h = (len(lines) - 1) * gap + calc_size
-                    first_base = rect.y0 + (rect.height - block_h) / 2 + 0.8 * calc_size
-                    pos_list = []
-                    for i, line in enumerate(lines):
-                        lw = _text_w(line, calc_size, use_ff)
-                        base = first_base + i * gap
-                        if rot == 180:  # 180° 视图里靠上的行对应页面坐标 y 较大一侧
-                            pos_list.append((rect.x0 + (rect.width + lw) / 2, rect.y0 + rect.y1 - base))
-                        else:
-                            pos_list.append((rect.x0 + (rect.width - lw) / 2, base))
+            for erase, bg in channel_b:
+                page.add_redact_annot(erase, fill=bg)
+            try:
+                page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
+                                      graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED)
+            except Exception:
+                page.apply_redactions()
+
+            # --- HarfBuzz HTMLBox 统一字体回填 ---
+            for job, plan in zip(jobs, plans):
+                if job.get('skip'):
+                    continue
+                blk = job['block']
+                fit = plan['fit']
+                dst = job['dst']
+                color = blk.get('color') or (0.0, 0.0, 0.0)
+                # 回填角度 = 页面原始旋转角 + 块局部旋转（MuPDF rotate 与旧版
+                # insert_text 同为逆时针语义；页面恢复旋转后显示水平正读）
+                render_rot = (orig_rot + plan['rot']) % 360  # plan.rot is in upright space
+                fit = dict(fit, render_rect=fit['render_rect'] * to_raw)
                 try:
-                    for line, pos in zip(lines, pos_list):
-                        page.insert_text(pos, line, fontname=fname, fontfile=use_ff,
-                                         fontsize=calc_size, color=(0, 0, 0), rotate=rot)
+                    if bundle is not None:
+                        spare, scale = cad_qa.render_block_htmlbox(
+                            page, bundle, dst, fit, color, rotate=render_rot,
+                            rtl=rtl)
+                        eff_size = fit['size'] * scale
+                    else:
+                        raise RuntimeError("no bundle")
                     ins_count += 1
+                    final_text[job['index']] = dst
+                    plan['eff_size'] = eff_size
+                    if eff_size < 4.0:
+                        qa_min_font += 1
+                    if fit.get('overflow'):
+                        qa_overflow.append({'text': dst[:40],
+                                            'safe_h': round(plan['safe'].height, 1),
+                                            'size': round(eff_size, 2)})
+                except Exception as e:
+                    # 旧版 PyMuPDF / htmlbox 失败：insert_text 兜底
+                    try:
+                        _fallback_render_text(page, fit['lines'], fit['size'],
+                                              fit['render_rect'], render_rot,
+                                              font_file, color)
+                        ins_count += 1
+                        final_text[job['index']] = dst
+                        plan['eff_size'] = fit['size']
+                    except Exception:
+                        continue
+                ck = job['ck']
+                if ck:
                     hit_counts[ck] = hit_counts.get(ck, 0) + 1
                     if ck not in cache:
                         new_entries[ck] = {'zh': dst, 'category': '', 'count': 0,
-                                             'updated_at': time.strftime('%Y-%m-%d %H:%M')}
-                except Exception:
-                    pass
-            print(f"  - 原图第 {real_pno} 页: 成功原位替换 {ins_count}/{len(boxes)} 项标注")
+                                           'updated_at': time.strftime('%Y-%m-%d %H:%M')}
+            for group in cad_layout.build_peer_groups([j['block'] for j in jobs], plans):
+                sizes = [plans[i]['eff_size'] for i in group if 'eff_size' in plans[i]]
+                if sizes and max(sizes) - min(sizes) > 0.05:
+                    qa_peer_nonuniform += 1
+            print(f"  - 原图第 {real_pno} 页: 成功原位替换 {ins_count}/{len(blocks)} 块标注"
+                  f"（同侪组 {n_groups}，避让 {qa_nudged}）")
+        for bi, blk in enumerate(blocks):
+            dst = final_text.get(bi, '')
+            count = len(blk['units'])
+            qa_units += count
+            if not dst or (not target_lang.startswith(('zh', 'ja')) and re.search(r'[一-鿿]', dst)):
+                qa_suspects.append(blk['text'][:24])
+            else:
+                qa_translated_units += count
         total_replaced += ins_count
 
         # 无论该页是否有可译标注，都必须恢复原始旋转角度
@@ -1315,13 +1703,20 @@ def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", 
     out_dir_path = os.path.dirname(output_path)
     if out_dir_path:
         os.makedirs(out_dir_path, exist_ok=True)
-    doc.save(output_path, garbage=3, deflate=True)
 
+    # 预览必须在 save 之前渲染：PyMuPDF 1.25 的 save(garbage>=1) 会就地重编号 xref，之后
+    # 内存文档的页面与字体缓存失效（单页图预览变成空白 Letter 页、多页图 HTMLBox 译文
+    # 出现乱码字形），而落盘 PDF 始终正确。
     preview_png = output_path.replace(".pdf", "_preview.png")
     try:
         doc[0].get_pixmap(dpi=150).save(preview_png)
     except Exception:
         preview_png = None
+
+    # garbage=4（而非 3）：额外按内容合并重复的二进制流。每块 insert_htmlbox 都会独立挂载
+    # 一份完整的 @font-face 字体流，garbage=3 不去重，30 页图纸因此膨胀到 500MB+。
+    # 不用 subset_fonts()：保留完整字形，渲染像素与 garbage=3 零差异。
+    doc.save(output_path, garbage=4, deflate=True)
 
     # 分引擎记账：单价未配置时只统计 Token 不算钱
     total_cost = None
@@ -1338,6 +1733,20 @@ def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", 
     if provider.get('balance_url'):
         final_balance, _ = get_balance(provider.get('api_key'), provider.get('balance_url'))
 
+    # 交付质检报告（附入 summary 末尾 + 独立 qa_report 字典）
+    qa_report = cad_qa.build_qa_report(
+        total_units=qa_units,
+        translated_count=qa_translated_units,
+        overflow_items=qa_overflow,
+        collision_count=qa_collisions,
+        min_font_items=qa_min_font,
+        untranslated_suspects=qa_suspects,
+        peer_group_count=qa_peers,
+        peer_nonuniform=qa_peer_nonuniform,
+        nudged=qa_nudged,
+        supplements=qa_supplements,
+    )
+
     summary = (
         "【翻译完成】\n"
         f"· 翻译引擎:       {engine_name} ({provider.get('vision_model')})\n"
@@ -1351,6 +1760,7 @@ def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", 
     if final_balance is not None:
         summary += f"· 账户最新余额:   ￥{final_balance:.2f} 元\n"
     summary += f"· 输出文件路径:   {output_path}"
+    summary += cad_qa.format_qa_summary(qa_report)
 
     print("\n" + "=" * 50)
     print(summary)
@@ -1367,7 +1777,8 @@ def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", 
         "final_balance": final_balance,
         "engine": engine_name,
         "source_lang": source_lang,
-        "summary": summary
+        "summary": summary,
+        "qa_report": qa_report
     }
 
 
@@ -1568,6 +1979,8 @@ def translate_images_in_workbook(wb, provider, lang_name, target_lang, progress_
     if not uniq:
         return stats, usage, lang_votes
 
+    if RapidOCR is None:
+        raise ImportError("图片文字翻译依赖 rapidocr_onnxruntime（当前环境未安装）")
     ocr_engine = RapidOCR()
     for h, item in uniq.items():
         item['img'] = np.array(Image.open(_io.BytesIO(item['data'])).convert('RGB'))
