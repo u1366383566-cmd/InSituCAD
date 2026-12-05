@@ -19,6 +19,7 @@ import time
 import uuid
 import socket
 import shutil
+import tempfile
 import fitz
 import threading
 import subprocess
@@ -26,6 +27,8 @@ from typing import Optional, Dict, Any, List
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import HTMLResponse, FileResponse, Response, JSONResponse
 import uvicorn
+
+import doc_pdf_sanitizer
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(BASE_DIR, "output")
@@ -59,7 +62,7 @@ def get_lan_ips():
     return ips
 
 
-def sanitize_upload_name(name: str) -> str:
+def sanitize_upload_name(name: Optional[str]) -> str:
     """上传文件名只保留 basename，并清洗路径分隔符等危险字符"""
     name = os.path.basename(name or "").strip()
     name = re.sub(r"[^\w\s.()\-]", "_", name)
@@ -880,14 +883,56 @@ async def start_docx_translation(
     return {"task_id": task_id, "status": "pending"}
 
 # ==================== 常规文档任务 ====================
+def _babeldoc_clipping_compat_available():
+    """Check whether the optional BabelDOC-only clipping hook was packaged."""
+    return os.path.isfile(os.path.join(BASE_DIR, "babeldoc_runtime", "babeldoc_clipping_compat.py"))
+
+
+def _babeldoc_child_command(babeldoc_exe: str, args: List[str]) -> List[str]:
+    """Run BabelDOC with a child-only versioned compatibility shim when available."""
+    command = [babeldoc_exe, *args]
+    if not _babeldoc_clipping_compat_available():
+        return command
+    shim_dir = os.path.join(BASE_DIR, "babeldoc_runtime")
+    bootstrap = (
+        "import sys; "
+        f"sys.path.insert(0, {shim_dir!r}); "
+        "import babeldoc_clipping_compat as compat; compat.install(); "
+        "from babeldoc.main import cli; cli()"
+    )
+    python_exe = os.path.join(os.path.dirname(babeldoc_exe), "python.exe" if os.name == "nt" else "python")
+    if not os.path.isfile(python_exe):
+        return command
+    return [python_exe, "-c", bootstrap, *args]
+
+
 def run_doc_task_worker(task_id: str, input_path: str, upload_base: str, out_base: str, mode: str, provider: Dict[str, Any], target_lang: str = "zh"):
-    """provider 为任务创建时锁定的引擎快照（OpenAI 兼容协议）"""
-    babeldoc_exe = os.path.join(BASE_DIR, "venv", "Scripts", "babeldoc.exe")
+    """通过 BabelDOC 执行文档翻译；预处理及参数可由环境变量回退/调节。"""
     out_type = "dual" if mode == "dual" else "mono"
     provider = provider or cad_pdf_translator.get_active_provider() or {}
+    babeldoc_exe = os.path.join(
+        BASE_DIR, "venv", "Scripts" if os.name == "nt" else "bin",
+        "babeldoc.exe" if os.name == "nt" else "babeldoc",
+    )
+    sanitized_path = None
+    babeldoc_input = input_path
+    if os.environ.get("INSITUCAD_DOC_PDF_SANITIZE", "0").strip().lower() not in {"0", "false", "no", "off"}:
+        # Keep BabelDOC's source stem under upload_base so its output ownership
+        # filter continues to recognize the generated artifact.
+        fd, sanitized_path = tempfile.mkstemp(prefix=f"{upload_base}_sanitized_", suffix=".pdf", dir=UPLOAD_DIR)
+        os.close(fd)
+        try:
+            stats = doc_pdf_sanitizer.sanitize_pdf(input_path, sanitized_path)
+            babeldoc_input = sanitized_path
+            append_log(task_id, f"PDF 预净化完成：移除 {stats['removed_text_show_ops']} 个确定不可见文本算子")
+        except Exception as exc:
+            cleanup_upload(sanitized_path)
+            sanitized_path = None
+            append_log(task_id, f"PDF 预净化失败，原文件回退：{exc}")
+
     cmd = [
         babeldoc_exe,
-        "--files", input_path,
+        "--files", babeldoc_input,
         "--openai",
         "--openai-model", provider.get("vision_model") or "deepseek-chat",
         "--openai-base-url", provider.get("base_url") or "https://api.deepseek.com/v1",
@@ -895,18 +940,23 @@ def run_doc_task_worker(task_id: str, input_path: str, upload_base: str, out_bas
         "--lang-in", "auto",
         "--lang-out", target_lang,
         "--no-watermark",
-        "--split-short-lines",
-        "--translate-table-text",
-        "--skip-scanned-detection",
-        "--output", OUTPUT_DIR
     ]
+    if os.environ.get("INSITUCAD_DOC_SPLIT_SHORT_LINES", "1").strip().lower() not in {"0", "false", "no", "off"}:
+        cmd.append("--split-short-lines")
+    if os.environ.get("INSITUCAD_DOC_TRANSLATE_TABLE_TEXT", "1").strip().lower() not in {"0", "false", "no", "off"}:
+        cmd.append("--translate-table-text")
+    if os.environ.get("INSITUCAD_DOC_DISABLE_RICH_TEXT", "0").strip().lower() in {"1", "true", "yes", "on"}:
+        cmd.append("--disable-rich-text-translate")
+    cmd.extend(["--skip-scanned-detection", "--output", OUTPUT_DIR])
     started = time.time()
     try:
         TASKS[task_id]["status"] = "processing"
         TASKS[task_id]["progress"] = 25.0
         TASKS[task_id]["message"] = "正在通过 BabelDoc 分析流式排版并批量翻译..."
 
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        timeout = float(os.environ.get("INSITUCAD_BABELDOC_TIMEOUT", "600"))
+        child_cmd = _babeldoc_child_command(cmd[0], cmd[1:])
+        p = subprocess.run(child_cmd, capture_output=True, text=True, timeout=timeout)
 
         # BabelDoc 产物名为 {输入主名}.no_watermark.{实际目标语言}.{mono|dual}.pdf。
         # 语言段按实际输出识别（不写死 .zh.，否则非中文目标翻译成功却找不到产物）；
@@ -959,6 +1009,8 @@ def run_doc_task_worker(task_id: str, input_path: str, upload_base: str, out_bas
     finally:
         TASKS[task_id]["finished_at"] = time.time()
         cleanup_upload(input_path)
+        if sanitized_path:
+            cleanup_upload(sanitized_path)
 
 @app.post("/api/translate/doc")
 async def start_doc_translation(
