@@ -48,7 +48,11 @@ class PdfSanitizerTests(unittest.TestCase):
             task_id = "sanitizer-test"
             server.TASKS[task_id] = {"logs": []}
             order = []
-            env_patch = patch.dict(os.environ, {"INSITUCAD_DOC_PDF_SANITIZE": "1"})
+            seen_cmds = []
+            env_patch = patch.dict(
+                os.environ,
+                {"INSITUCAD_DOC_PDF_SANITIZE": "1", "INSITUCAD_BABELDOC_TIMEOUT": "600"},
+            )
             def sanitize(src, dst):
                 order.append("sanitize")
                 self.assertEqual(src, source)
@@ -57,6 +61,7 @@ class PdfSanitizerTests(unittest.TestCase):
                 return {"removed_text_show_ops": 2, "changed_pages": 1}
             def run(cmd, **kwargs):
                 order.append("babeldoc")
+                seen_cmds.append(cmd)
                 self.assertIn("_sanitized_", cmd[cmd.index("--files") + 1])
                 self.assertEqual(kwargs.get("timeout"), 600.0)
                 return SimpleNamespace(returncode=1, stderr="no output", stdout="")
@@ -70,8 +75,12 @@ class PdfSanitizerTests(unittest.TestCase):
                     server.run_doc_task_worker(task_id, source, "upload-base", "out", "mono", {}, "zh")
                 self.assertEqual(order, ["sanitize", "babeldoc"])
                 self.assertFalse(any("_sanitized_" in name for name in os.listdir(directory)))
-                self.assertTrue(any("\\Scripts\\babeldoc.exe" in value or "/bin/babeldoc" in value
-                                    for value in [os.path.join(server.BASE_DIR, "venv", "Scripts", "babeldoc.exe")]))
+                expected_suffix = os.path.join(
+                    "venv",
+                    "Scripts" if os.name == "nt" else "bin",
+                    "babeldoc.exe" if os.name == "nt" else "babeldoc",
+                )
+                self.assertTrue(seen_cmds[0][0].endswith(expected_suffix))
             finally:
                 server.OUTPUT_DIR, server.UPLOAD_DIR = output_dir, upload_dir
                 server.TASKS.pop(task_id, None)
