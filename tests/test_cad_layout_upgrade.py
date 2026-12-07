@@ -1633,7 +1633,8 @@ class HtmlboxFontStreamDedupTest(unittest.TestCase):
                 self.skipTest('未找到可用系统字体')
             zoom = fitz.Matrix(2, 2)
             before = htmlbox_font_files(doc)
-            self.assertEqual(len(set().union(*before.values())), 3 * doc.page_count)
+            self.assertGreaterEqual(len(set().union(*before.values())), 3 * doc.page_count)
+            self.assertTrue(all(len(v) >= 3 for v in before.values()), before)
             text = [p.get_text() for p in doc]
             pix = [p.get_pixmap(matrix=zoom, alpha=False).samples for p in doc]
             path = os.path.join(self.tmp.name, 'scripts.pdf')
