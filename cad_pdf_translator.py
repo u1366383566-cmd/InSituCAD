@@ -1119,6 +1119,36 @@ def _fallback_render_text(page, lines, size, rect, rot, font_file, color=(0, 0, 
                          fontsize=size, color=color, rotate=rot)
 
 
+def _dedup_font_streams(doc):
+    """Deduplicate identical embedded /FontFile* streams on /FontDescriptor xrefs."""
+    canonical = {}
+    for xref in range(1, doc.xref_length()):
+        if doc.xref_get_key(xref, "Type")[1] != "/FontDescriptor":
+            continue
+        for key in ("FontFile", "FontFile2", "FontFile3"):
+            kind, ref = doc.xref_get_key(xref, key)
+            if kind != "xref":
+                continue
+            font_xref = int(ref.split()[0])
+            try:
+                raw = doc.xref_stream(font_xref)
+            except Exception:
+                raw = doc.xref_stream_raw(font_xref)
+            if not raw:
+                continue
+            subtype = doc.xref_get_key(font_xref, "Subtype")[1]
+            sig = (key, subtype, hashlib.sha256(raw).digest())
+            target = canonical.setdefault(sig, font_xref)
+            if target != font_xref:
+                doc.xref_set_key(xref, key, f"{target} 0 R")
+
+
+def _save_pdf_dedup_fonts(doc, output_path):
+    """Save PDF with only font streams deduplicated (avoiding garbage=4 XObject merging)."""
+    _dedup_font_streams(doc)
+    doc.save(output_path, garbage=3, deflate=True)
+
+
 def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", progress_callback=None, provider=None, ocr_api_url=None):
     """
     处理 CAD 图纸翻译主入口（视觉读图管线 · 可交付级排版升级版）。
@@ -1713,10 +1743,12 @@ def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", 
     except Exception:
         preview_png = None
 
-    # garbage=4（而非 3）：额外按内容合并重复的二进制流。每块 insert_htmlbox 都会独立挂载
-    # 一份完整的 @font-face 字体流，garbage=3 不去重，30 页图纸因此膨胀到 500MB+。
-    # 不用 subset_fonts()：保留完整字形，渲染像素与 garbage=3 零差异。
-    doc.save(output_path, garbage=4, deflate=True)
+    # 只去重 /FontDescriptor 引用的嵌入字体流并用 garbage=3 保存：每块 insert_htmlbox
+    # 会独立挂载一份完整 @font-face 字体流，直接 garbage=3 不去重会导致 30 页图纸膨胀到
+    # 500MB+；而 garbage=4 会连同 /fullpage Form XObject 流一并跨页/跨块合并，导致 PDF
+    # 编辑器修改其中一处文字后所有共享该 Form XObject 的文本块一起变成空白。
+    # 不用 subset_fonts()：保留完整字形，渲染像素与不去重时零差异。
+    _save_pdf_dedup_fonts(doc, output_path)
 
     # 分引擎记账：单价未配置时只统计 Token 不算钱
     total_cost = None

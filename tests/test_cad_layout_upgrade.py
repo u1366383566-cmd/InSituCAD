@@ -1495,11 +1495,37 @@ def htmlbox_font_files(doc):
     return files
 
 
+def htmlbox_form_xobjects(doc):
+    """列出全部 HTMLBox 生成的 Form XObject（外层 fzFrm 与内层 fullpage）每次引用到的 xref。"""
+    refs = []
+    for pno in range(doc.page_count):
+        for xobj in doc.get_page_xobjects(pno):
+            outer_xref, name = xobj[0], xobj[1]
+            if not name.startswith('fzFrm'):
+                continue
+            refs.append(outer_xref)
+            kind, rval = doc.xref_get_key(outer_xref, 'Resources')
+            if kind == 'xref':
+                kind, xval = doc.xref_get_key(int(rval.split()[0]), 'XObject')
+                if kind == 'xref':
+                    xval = doc.xref_object(int(xval.split()[0]), compressed=False)
+            elif kind == 'dict':
+                xval = rval
+            else:
+                xval = ''
+            for m in re.finditer(r'(\d+)\s+\d+\s+R', xval):
+                inner_xref = int(m.group(1))
+                if doc.xref_get_key(inner_xref, 'Subtype')[1] == '/Form':
+                    refs.append(inner_xref)
+    return refs
+
+
 class HtmlboxFontStreamDedupTest(unittest.TestCase):
     """HTMLBox 字体流去重：每块 insert_htmlbox 都独立挂载一份完整的 @font-face 字体流，
-    garbage=3 原样落盘（30 页图纸 1,018 份重复 Arial 流 → 549.61 MB）。process_pdf 以
-    garbage=4 保存后字体对象仍逐块独立，字体文件全文件只剩 1 份，渲染像素与文本同保存前
-    零差异（不做字体子集化）。"""
+    garbage=3 原样落盘（30 页图纸 1,018 份重复 Arial 流 → 549.61 MB）。process_pdf 先按内容
+    哈希仅合并 /FontDescriptor 引用的 /FontFile* 字体流，再以 garbage=3 保存：字体对象与
+    HTMLBox Form XObject（含内层 /fullpage）仍逐块独立不跨块/跨页共享，字体文件全文件只剩
+    1 份，渲染像素与文本同保存前零差异（不做字体子集化）。"""
 
     @classmethod
     def setUpClass(cls):
@@ -1507,12 +1533,12 @@ class HtmlboxFontStreamDedupTest(unittest.TestCase):
         cls.src = os.path.join(cls.tmp.name, 'pod_booklet.pdf')
         cls.out = os.path.join(cls.tmp.name, 'pod_booklet_out.pdf')
         build_pod_booklet(cls.src)
+        real_dedup = translator._dedup_font_streams
         real_save = fitz.Document.save
         cls.save_calls, cls.before = [], {}
 
-        def spy_save(doc, filename, **kwargs):
-            # 记下保存瞬间的内存态（即 garbage=3 会原样落盘的内容），随后照常执行生产保存
-            cls.save_calls.append((filename, kwargs))
+        def spy_dedup(doc):
+            # 记下字体流去重与保存前的内存态，随后照常执行生产去重逻辑
             files = htmlbox_font_files(doc)
             cls.before.update(
                 font_objects=len(htmlbox_fonts(doc)),
@@ -1521,9 +1547,14 @@ class HtmlboxFontStreamDedupTest(unittest.TestCase):
                 text=[p.get_text() for p in doc],
                 pix=[p.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False).samples for p in doc],
             )
+            return real_dedup(doc)
+
+        def spy_save(doc, filename, **kwargs):
+            cls.save_calls.append((filename, kwargs))
             return real_save(doc, filename, **kwargs)
 
-        with patch.object(fitz.Document, 'save', spy_save):
+        with patch.object(translator, '_dedup_font_streams', spy_dedup), \
+             patch.object(fitz.Document, 'save', spy_save):
             cls.result = run_pipeline(cls.src, cls.out, target='en', extra=POD_TRANS)
         cls.doc = fitz.open(cls.out)
 
@@ -1532,9 +1563,13 @@ class HtmlboxFontStreamDedupTest(unittest.TestCase):
         cls.doc.close()
         cls.tmp.cleanup()
 
-    def test_pipeline_saves_with_garbage4(self):
+    def test_pipeline_saves_with_garbage3_and_unshared_form_xobjects(self):
         self.assertTrue(self.result['success'], self.result.get('error'))
-        self.assertEqual(self.save_calls, [(self.out, {'garbage': 4, 'deflate': True})])
+        self.assertEqual(self.save_calls, [(self.out, {'garbage': 3, 'deflate': True})])
+        refs = htmlbox_form_xobjects(self.doc)
+        self.assertGreater(len(refs), 0)
+        self.assertEqual(len(refs), len(set(refs)),
+                         'HTMLBox Form XObject 不应跨块或跨页共享')
 
     def test_htmlbox_fonts_stay_separate_but_share_one_font_stream(self):
         blocks = 8 * DEDUP_PAGES  # 每页 8 块回填
@@ -1602,13 +1637,15 @@ class HtmlboxFontStreamDedupTest(unittest.TestCase):
             text = [p.get_text() for p in doc]
             pix = [p.get_pixmap(matrix=zoom, alpha=False).samples for p in doc]
             path = os.path.join(self.tmp.name, 'scripts.pdf')
-            doc.save(path, garbage=4, deflate=True)
+            translator._save_pdf_dedup_fonts(doc, path)
         finally:
             doc.close()
         with fitz.open(path) as saved:
-            # 每种字体文件全文件只剩 1 份
+            # 每种字体文件全文件只剩 1 份，且 Form XObject 不共享
             self.assertEqual(sorted(len(v) for v in htmlbox_font_files(saved).values()),
                              [1] * len(before))
+            refs = htmlbox_form_xobjects(saved)
+            self.assertEqual(len(refs), len(set(refs)))
             self.assertEqual([p.get_text() for p in saved], text)
             for pno in range(saved.page_count):
                 self.assertEqual(saved[pno].get_pixmap(matrix=zoom, alpha=False).samples,
