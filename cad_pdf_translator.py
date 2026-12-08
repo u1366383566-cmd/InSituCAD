@@ -451,6 +451,19 @@ def translate_text_blocks(text_map, provider, lang_name, batch_progress=None,
                 "[{\"id\": 1, \"original\": \"...\", \"translation\": \"...\", \"lang\": \"en\"}]，"
                 "必须覆盖全部编号，一个都不能漏，不要输出任何其他解释。输入如下：\n"
                 + json.dumps(payload_items, ensure_ascii=False))
+        elif prompt_style == 'repair':
+            prompt = (
+                "你是资深的酒店家具定制与室内深化施工图专家。输入 JSON 数组的每个元素是"
+                "工程图纸上一行已翻译但译文仍保留原文汉字未译出（或首轮漏译）的文字，"
+                "可能是短标、圈内单字或标注行。请把每条 original 完整翻译为"
+                f"{lang_name}；translation 中不得出现任何汉字，也不得原样返回原文；"
+                "若条目带 context 字段，参考其邻近文字理解语义后再译；圈内单字按图纸"
+                "语境选最贴切的工程用词（如 进→Enter/In，出→Out/Exit，里→Inside/Inner，"
+                "外→Outside），同一张图内重复出现的术语译法必须完全一致。"
+                "严格输出与输入长度完全一致的 JSON 数组: "
+                "[{\"id\": 1, \"original\": \"...\", \"translation\": \"...\", \"lang\": \"en\"}]，"
+                "必须覆盖全部编号，一个都不能漏，不要输出任何其他解释。输入如下：\n"
+                + json.dumps(payload_items, ensure_ascii=False))
         else:
             prompt = (
                 "你是资深的酒店家具定制与室内深化施工图专家。输入 JSON 数组的每个元素是建筑图纸上"
@@ -777,6 +790,21 @@ def is_translatable(text):
     if t.lower() in DEFAULT_SKIP:
         return False
     return True
+
+
+# 残留汉字兜底：非中文/日文目标下，圈内单字等短标偶发被模型原样返回。
+# 首轮翻译后仍含汉字的块强制补译；补译仍不达标时，孤立单字按工程用词确定性兜底。
+_HAN_RESIDUE_RE = re.compile(r'[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]')
+_SINGLE_HAN_FALLBACK_EN = {
+    '进': 'Enter', '出': 'Out', '里': 'Inside', '内': 'Inside', '外': 'Outside',
+    '上': 'Top', '下': 'Bottom', '左': 'Left', '右': 'Right',
+    '前': 'Front', '后': 'Rear', '中': 'Center', '开': 'Open', '关': 'Close',
+}
+
+
+def has_han_residue(text):
+    """文本中是否仍残留汉字（含扩展 A 与兼容区）"""
+    return bool(_HAN_RESIDUE_RE.search(str(text or '')))
 
 
 # ==================== 回填排版：宽度估算 / 字号反推 / 自动折行 ====================
@@ -1149,6 +1177,66 @@ def _save_pdf_dedup_fonts(doc, output_path):
     doc.save(output_path, garbage=3, deflate=True)
 
 
+def repair_residual_han(blocks, vlm_results, provider, lang_name, target_lang):
+    """残留汉字补译：非中文/日文目标下，首轮仍缺失或仍含汉字的块强制重译一次。
+
+    圈内单字（如「出」）偶发被模型原样返回，导致该块既不擦除也不回填、原文
+    汉字留在图上。这里只收集这类块，按原上下文整块重译；重译后仍含汉字时，
+    孤立单字按工程用词确定性兜底（仅英语方向），其余保持原样交由质检报告。
+    返回 (补译块数, usage)；无残留时 usage 为 None。"""
+    if not provider or str(target_lang).startswith(('zh', 'ja')):
+        return 0, None
+    text_map = {}
+    block_meta = {}
+    for bi, blk in enumerate(blocks):
+        original = _join_unit_texts(blk['units']).strip()
+        if not original or not has_han_residue(original):
+            continue
+        trans = (vlm_results.get(bi, (None, ''))[1] or '').strip()
+        if trans and not has_han_residue(trans):
+            continue
+        text_map[bi] = original
+        block_meta[bi] = {'kind': blk.get('kind'),
+                          'context': blk.get('context', '')}
+    if not text_map:
+        return 0, None
+    try:
+        items, usage = translate_text_blocks(text_map, provider, lang_name,
+                                             block_meta=block_meta,
+                                             prompt_style='repair')
+    except Exception as e:
+        # 补译是尽力而为的兜底：失败不得中断整页翻译
+        print(f"  [残留汉字补译失败] {e}")
+        return 0, None
+    fixed = 0
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        try:
+            iid = int(it.get('id', -1))
+        except Exception:
+            continue
+        if iid not in text_map:
+            continue
+        trans = str(it.get('translation', '')).strip()
+        if not trans:
+            continue
+        if has_han_residue(trans):
+            src = text_map[iid].strip()
+            if (len(src) == 1 and src in _SINGLE_HAN_FALLBACK_EN
+                    and str(target_lang).startswith('en')):
+                trans = _SINGLE_HAN_FALLBACK_EN[src]
+            else:
+                continue
+        if trans == text_map[iid]:
+            continue
+        vlm_results[iid] = (text_map[iid], trans)
+        fixed += 1
+    if fixed < len(text_map):
+        print(f"  [残留汉字补译未达标] {len(text_map) - fixed}/{len(text_map)} 块")
+    return fixed, usage
+
+
 def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", progress_callback=None, provider=None, ocr_api_url=None):
     """
     处理 CAD 图纸翻译主入口（视觉读图管线 · 可交付级排版升级版）。
@@ -1413,6 +1501,17 @@ def process_pdf(input_path, output_path, selected_pages=None, target_lang="zh", 
                                           for j in range(len(blocks[i]['units']))])
                 if all(unit_trans.get((i, j)) for j in range(len(blocks[i]['units']))):
                     vlm_results[i] = (orig, trans)
+
+        # --- 2.5) 残留汉字补译：非中日目标下首轮仍缺失/仍含汉字的块强制重译 ---
+        # 典型场景：圈内单字「出」被模型原样返回，dst==original 时既不擦除也不
+        # 回填，汉字原样留在图上。按块级原文 + 邻近上下文重译一次再进入排版。
+        repaired, repair_usage = repair_residual_han(
+            blocks, vlm_results, provider, lang_name, target_lang)
+        if repair_usage:
+            vlm_usage['prompt_tokens'] += repair_usage.get('prompt_tokens', 0)
+            vlm_usage['completion_tokens'] += repair_usage.get('completion_tokens', 0)
+        if repaired:
+            print(f"  - 原图第 {real_pno} 页: 残留汉字补译 {repaired} 块")
 
         # --- 3) 确定回填内容：企业词库强制优先（块级 + 单元级键） ---
         # 词库键按翻译方向隔离：非中文目标使用 "原文@@目标语言" 后缀键，

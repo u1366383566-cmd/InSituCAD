@@ -59,9 +59,27 @@ ZH_TRANS = {
 CONDENSE_ZH = "凝练译"
 
 
-def make_translate(extra=None, condense_map=None, long_map=None):
+def make_translate(extra=None, condense_map=None, long_map=None,
+                   residual_map=None, repair_map=None, calls=None):
+    def _normal(original, lang_name):
+        t = None
+        if extra:
+            t = extra.get(original)
+        if t is None and long_map:
+            t = long_map.get(original)
+        if t is None and lang_name not in ('简体中文', '繁体中文'):
+            t = {'德语': 'Technischer Hinweis', '俄语': 'Примечание',
+                 '阿拉伯语': 'ملاحظة'}.get(lang_name, 'Technical note')
+        if t is None:
+            t = ZH_TRANS.get(original)
+        if t is None:
+            t = ZH_TRANS.get(original.split('\n')[0], "中文译文")
+        return t
+
     def fake_translate(text_map, provider, lang_name, batch_progress=None,
                        block_meta=None, prompt_style=None):
+        if calls is not None:
+            calls.append(prompt_style or 'normal')
         if prompt_style == 'condense' and condense_map:
             items = []
             for k, original in text_map.items():
@@ -71,18 +89,16 @@ def make_translate(extra=None, condense_map=None, long_map=None):
             return items, {"prompt_tokens": 1, "completion_tokens": 1}
         items = []
         for k, original in text_map.items():
-            t = None
-            if extra:
-                t = extra.get(original)
-            if t is None and long_map:
-                t = long_map.get(original)
-            if t is None and lang_name not in ('简体中文', '繁体中文'):
-                t = {'德语': 'Technischer Hinweis', '俄语': 'Примечание',
-                     '阿拉伯语': 'ملاحظة'}.get(lang_name, 'Technical note')
-            if t is None:
-                t = ZH_TRANS.get(original)
-            if t is None:
-                t = ZH_TRANS.get(original.split('\n')[0], "中文译文")
+            if prompt_style == 'repair':
+                # 补译轮：模拟模型修复（可指定 repair_map 强制再次原样返回）
+                t = (repair_map or {}).get(original)
+                if t is None:
+                    t = _normal(original, lang_name)
+            else:
+                # 首轮：residual_map 模拟模型把单字原样返回、不再翻译
+                t = (residual_map or {}).get(original)
+                if t is None:
+                    t = _normal(original, lang_name)
             items.append({"id": k, "original": original, "translation": t,
                           "lang": "en"})
         return items, {"prompt_tokens": 10, "completion_tokens": 10}
@@ -151,10 +167,12 @@ def build_mock_drawing(path, tiny_cell=False):
 
 
 def run_pipeline(source, out, target='zh', extra=None, condense_map=None,
-                 long_map=None):
+                 long_map=None, residual_map=None, repair_map=None, calls=None):
     with patch.object(translator, 'remote_ocr', return_value=[]), \
          patch.object(translator, 'translate_text_blocks',
-                      side_effect=make_translate(extra, condense_map, long_map)), \
+                      side_effect=make_translate(extra, condense_map, long_map,
+                                                 residual_map, repair_map,
+                                                 calls)), \
          patch.object(translator, 'load_cache', return_value={}), \
          patch.object(translator, 'save_cache'), \
          patch.object(translator, 'bump_cache_counts'):
@@ -572,6 +590,78 @@ class EndToEndMockDrawingTest(unittest.TestCase):
     def test_original_english_removed(self):
         self.assertFalse(self._spans_with_text("Smoke detectors"),
                          "原英文未被擦除")
+
+
+class ResidualHanRepairTest(unittest.TestCase):
+    """圈内单字首轮漏译（模型原样返回）时的残留汉字补译回归：
+    非中文/日文目标下强制重译；重译仍不达标时孤立单字按工程用词兜底。"""
+
+    def _run(self, repair_map=None, calls=None):
+        tmp = tempfile.TemporaryDirectory(prefix='cadrepair-')
+        try:
+            src = os.path.join(tmp.name, 'drawing.pdf')
+            build_mock_drawing(src)
+            out = os.path.join(tmp.name, 'out.pdf')
+            res = run_pipeline(src, out, target='en',
+                               residual_map={'进': '进', '出': '出'},
+                               repair_map=repair_map, calls=calls)
+            self.assertTrue(res.get('success'), res.get('error'))
+            doc = fitz.open(out)
+            try:
+                spans = collect_spans(doc[0])
+            finally:
+                doc.close()
+            return res, spans
+        finally:
+            tmp.cleanup()
+
+    def test_residual_han_repaired_by_model(self):
+        calls = []
+        res, spans = self._run(repair_map={'进': 'Enter', '出': 'Exit'},
+                               calls=calls)
+        texts = "".join(s['text'] for s in spans)
+        self.assertNotIn('出', texts)
+        self.assertNotIn('进', texts)
+        self.assertIn('Exit', texts)
+        self.assertIn('Enter', texts)
+        self.assertIn('repair', calls)
+        qa = res['qa_report']
+        self.assertEqual(qa['pass_rate'], 1.0, qa['untranslated_suspects'])
+        self.assertFalse(qa['untranslated_suspects'])
+
+    def test_residual_han_falls_back_to_engineering_terms(self):
+        calls = []
+        # 补译轮仍原样返回汉字 → 孤立单字按工程用词兜底
+        res, spans = self._run(repair_map={'进': '进', '出': '出'}, calls=calls)
+        texts = "".join(s['text'] for s in spans)
+        self.assertNotIn('出', texts)
+        self.assertNotIn('进', texts)
+        self.assertIn('Out', texts)
+        self.assertIn('Enter', texts)
+        self.assertIn('repair', calls)
+        self.assertFalse(res['qa_report']['untranslated_suspects'])
+
+    def test_repair_covers_ocr_blocks_and_skips_han_targets(self):
+        """OCR 路径（SHX/圈内单字）翻译缺失同样纳入补译；中日目标不补译"""
+        blocks = [{'units': [{'text': '出'}], 'source': 'ocr',
+                   'kind': 'circle', 'context': 'Air Outlet'}]
+        vlm_results = {}
+        calls = []
+        with patch.object(translator, 'translate_text_blocks',
+                          side_effect=make_translate(repair_map={'出': 'Out'},
+                                                     calls=calls)):
+            fixed, usage = translator.repair_residual_han(
+                blocks, vlm_results, {'name': 'mock'}, '英语', 'en')
+        self.assertEqual(fixed, 1)
+        self.assertEqual(vlm_results[0][1], 'Out')
+        self.assertEqual(calls, ['repair'])
+        self.assertEqual(usage['prompt_tokens'], 10)
+
+        vlm_results = {}
+        fixed, usage = translator.repair_residual_han(
+            blocks, vlm_results, {'name': 'mock'}, '简体中文', 'zh')
+        self.assertEqual((fixed, usage), (0, None))
+        self.assertEqual(vlm_results, {})
 
 
 class MultiLanguageTest(unittest.TestCase):
